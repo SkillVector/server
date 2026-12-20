@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>激活账号 · 智向</title>
+  <style>
+    body { margin: 0; background: #f3f6fa; color: #192b44; font: 16px/1.6 system-ui, sans-serif; }
+    main { max-width: 24rem; margin: 10vh auto; background: white; padding: 32px; border: 1px solid #dae1eb; border-radius: 16px; }
+    h1 { margin: 16px 0 0; font-size: 26px; }
+    p { color: #55677b; }
+    label, a, button, input { display: block; margin-top: 16px; }
+    input, button, a { box-sizing: border-box; width: 100%; font: inherit; padding: 10px; border-radius: 8px; border: 1px solid #b3c0cf; }
+    input { margin-top: 4px; }
+    button, a { background: #1556b7; color: white; text-align: center; cursor: pointer; border: none; text-decoration: none; }
+    button:disabled { opacity: .6; }
+    [role=alert] { color: #a42a28; }
+    [hidden] { display: none; }
+  </style>
+  <script src="./activate.js" defer></script>
+</head>
+<body>
+  <main>
+    <strong>智向 / SkillVector</strong>
+    <h1 id="title">激活账号</h1>
+    <form method="post" hidden>
+      <p>请设置登录密码，确认此邮箱属于你。</p>
+      <label>登录密码<input id="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" placeholder="8 至 128 个字符" required></label>
+      <label>再次输入密码<input id="confirm" type="password" autocomplete="new-password" required></label>
+      <button>确认激活</button>
+    </form>
+    <p role="alert"></p>
+    <section hidden>
+      <p>请用收到邀请的校园邮箱和刚设置的密码登录智向。</p>
+      <a rel="noreferrer">前往登录</a>
+    </section>
+    <noscript>请启用 JavaScript 后重新打开邮件链接。</noscript>
+  </main>
+</body>
+</html>

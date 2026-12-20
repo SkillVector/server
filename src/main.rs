@@ -1,0 +1,115 @@
+mod console;
+#[cfg(unix)]
+mod control;
+
+use std::{error::Error, future::IntoFuture};
+
+use axum::serve;
+use skillvector_server::{app, config::Config};
+use tokio::{net::TcpListener, sync::watch};
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let mut args = std::env::args_os().skip(1);
+    if let Some(command) = args.next() {
+        #[cfg(unix)]
+        if command == "admin-key" && args.len() == 1 {
+            return Ok(control::command(args.next().unwrap()).await?);
+        }
+        return Err("usage: skillvector-server [admin-key show|reset]".into());
+    }
+
+    let interactive = console::is_interactive();
+    init_tracing(interactive);
+    let config = Config::from_env()?;
+    let state = app::AppState::initialize(&config.database_url, config.oidc).await?;
+    let listener = TcpListener::bind(config.bind_address).await?;
+    let address = listener.local_addr()?;
+    let mut admin_console = None;
+    #[cfg(unix)]
+    let admin = if let Some(config) = config.admin {
+        let listener = TcpListener::bind(config.bind_address).await?;
+        let key = skillvector_server::AdminKey::generate();
+        let control = control::Control::bind(key.clone())?;
+        admin_console = Some((listener.local_addr()?, key.clone()));
+        Some((listener, state.admin_router(key), control))
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    if config.admin.is_some() {
+        return Err("admin control requires Unix domain sockets".into());
+    }
+
+    info!(%address, "server listening");
+    if let Some((address, _)) = &admin_console {
+        info!(%address, "internal admin listening");
+    }
+    let (exit, stop) = watch::channel(());
+    if interactive {
+        console::start(address, admin_console, exit)?;
+    }
+    let public = serve(listener, app::router(state)).with_graceful_shutdown(shutdown(stop.clone()));
+    #[cfg(unix)]
+    if let Some((listener, router, control)) = admin {
+        let internal = serve(listener, router).with_graceful_shutdown(shutdown(stop));
+        tokio::select! {
+            result = async { tokio::try_join!(public.into_future(), internal.into_future()) } => { result?; }
+            result = control.serve() => result?,
+        }
+        return Ok(());
+    }
+    public.await?;
+
+    Ok(())
+}
+
+fn init_tracing(interactive: bool) {
+    // Keep routine access logs off the input line unless explicitly requested.
+    let default = if interactive {
+        "info,skillvector_server::request_id=warn"
+    } else {
+        "info"
+    };
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+}
+
+async fn shutdown(mut stop: watch::Receiver<()>) {
+    tokio::select! {
+        Ok(()) = stop.changed() => {},
+        _ = shutdown_signal() => {},
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let terminate = async {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut signal) => {
+                    signal.recv().await;
+                }
+                Err(error) => warn!(%error, "failed to register SIGTERM handler"),
+            }
+        };
+
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => {
+                if let Err(error) = result {
+                    warn!(%error, "failed to listen for Ctrl-C");
+                }
+            }
+            _ = terminate => {}
+        }
+    }
+
+    #[cfg(not(unix))]
+    if let Err(error) = tokio::signal::ctrl_c().await {
+        warn!(%error, "failed to listen for Ctrl-C");
+    }
+
+    info!("shutdown signal received");
+}
