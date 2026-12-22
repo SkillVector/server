@@ -18,28 +18,42 @@ async fn main() -> Result<(), Box<dyn Error>> {
         if command == "admin-key" && args.len() == 1 {
             return Ok(control::command(args.next().unwrap()).await?);
         }
-        return Err("usage: skillvector-server [admin-key show|reset]".into());
+        #[cfg(all(unix, debug_assertions))]
+        if command == "dev-password"
+            && args.len() == 1
+            && args.next().is_some_and(|action| action == "show")
+            && std::env::var("APP_ENV").as_deref() == Ok("development")
+        {
+            return Ok(control::show_dev_password().await?);
+        }
+        return Err("usage: skillvector-server [admin-key show|reset] [dev-password show]".into());
     }
 
     let interactive = console::is_interactive();
     init_tracing(interactive);
-    let config = Config::from_env()?;
-    let state = app::AppState::initialize(&config.database_url, config.oidc).await?;
-    let listener = TcpListener::bind(config.bind_address).await?;
+    let mut config = Config::from_env()?;
+    let bind_address = config.bind_address;
+    let admin_config = config.admin.take();
+    let state = app::AppState::initialize(config).await?;
+    let listener = TcpListener::bind(bind_address).await?;
     let address = listener.local_addr()?;
     let mut admin_console = None;
     #[cfg(unix)]
-    let admin = if let Some(config) = config.admin {
+    let admin = if let Some(config) = admin_config {
         let listener = TcpListener::bind(config.bind_address).await?;
         let key = skillvector_server::AdminKey::generate();
-        let control = control::Control::bind(key.clone())?;
+        let control = control::Control::bind(
+            key.clone(),
+            #[cfg(debug_assertions)]
+            state.dev_password.clone(),
+        )?;
         admin_console = Some((listener.local_addr()?, key.clone()));
         Some((listener, state.admin_router(key), control))
     } else {
         None
     };
     #[cfg(not(unix))]
-    if config.admin.is_some() {
+    if admin_config.is_some() {
         return Err("admin control requires Unix domain sockets".into());
     }
 
@@ -49,7 +63,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let (exit, stop) = watch::channel(());
     if interactive {
-        console::start(address, admin_console, exit)?;
+        console::start(
+            address,
+            admin_console,
+            exit,
+            #[cfg(debug_assertions)]
+            state.dev_password.clone(),
+        )?;
     }
     let public = serve(listener, app::router(state)).with_graceful_shutdown(shutdown(stop.clone()));
     #[cfg(unix)]

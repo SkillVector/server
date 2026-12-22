@@ -22,8 +22,14 @@ impl Database {
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
             .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .max_connections(5)
+        // Keep the in-memory database alive for the lifetime of the development server.
+        let pool = SqlitePoolOptions::new();
+        let pool = if database_url == "sqlite::memory:" {
+            pool.max_connections(1).idle_timeout(None).max_lifetime(None)
+        } else {
+            pool.max_connections(5)
+        };
+        let pool = pool
             .connect_with(options)
             .await
             .map_err(DatabaseError::Connection)?;

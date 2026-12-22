@@ -30,6 +30,98 @@ pub(crate) struct User {
     pub email: String,
     pub display_name: String,
     pub role: Role,
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub developer: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct SessionAuth {
+    pool: SqlitePool,
+    #[cfg(debug_assertions)]
+    developer_id: Option<std::sync::Arc<str>>,
+}
+
+impl SessionAuth {
+    pub(crate) fn new(pool: SqlitePool) -> Self {
+        Self {
+            pool,
+            #[cfg(debug_assertions)]
+            developer_id: None,
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    const DEVELOPER_EMAIL: &'static str = "dev@cjlu.edu.cn";
+    #[cfg(debug_assertions)]
+    pub(crate) async fn seed_developer(&mut self, password: String) -> Result<(), ApiError> {
+        let hash = hash_password(password.clone()).await?;
+        let id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO users (id, email, password_hash, role, display_name, created_at, updated_at)
+             VALUES (?, ?, ?, 'teacher', '开发管理员', datetime('now'), datetime('now'))",
+        )
+        .bind(&id)
+        .bind("dev@cjlu.edu.cn")
+        .bind(&hash)
+        .execute(&self.pool)
+        .await?;
+        self.developer_id = Some(id.into());
+
+        for (email, name, role) in [
+            ("dev-student@cjlu.edu.cn", "开发学生", Role::Student),
+            ("dev-teacher@cjlu.edu.cn", "开发教师", Role::Teacher),
+            ("dev-recruiter@cjlu.edu.cn", "开发招聘者", Role::Recruiter),
+        ] {
+            let id = uuid::Uuid::new_v4().to_string();
+            sqlx::query(
+                "INSERT INTO users (id, email, password_hash, role, display_name, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))",
+            )
+            .bind(id)
+            .bind(email)
+            .bind(&hash)
+            .bind(role)
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn lookup(&self, hash: &str) -> Result<User, ApiError> {
+        let user = sqlx::query_as::<_, User>(
+            "SELECT u.id, u.email, u.display_name, u.role FROM users u JOIN sessions s ON u.id=s.user_id
+             WHERE s.token_hash=? AND s.expires_at>unixepoch() AND u.disabled_at IS NULL
+               AND u.activation_hash IS NULL AND u.must_change_password=0",
+        )
+        .bind(hash)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(ApiError::unauthorized)?;
+        if !is_school_email(&user.email) {
+            return Err(ApiError::unauthorized());
+        }
+        #[cfg(debug_assertions)]
+        if self.developer_id.as_deref() == Some(&user.id)
+            && user.email == Self::DEVELOPER_EMAIL
+            && user.role == Role::Teacher
+        {
+            return Ok(User {
+                developer: true,
+                ..user
+            });
+        }
+        Ok(user)
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) async fn require_developer(&self, token: &str) -> Result<(), ApiError> {
+        if self.developer_id.is_none() || !self.lookup(&digest(token)).await?.developer {
+            return Err(ApiError::unauthorized());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -46,7 +138,7 @@ pub(crate) fn protected() -> Router<SqlitePool> {
 }
 
 pub(crate) async fn authenticate(
-    State(pool): State<SqlitePool>,
+    State(auth): State<SessionAuth>,
     mut req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
@@ -58,14 +150,7 @@ pub(crate) async fn authenticate(
         .filter(|v| !v.is_empty())
         .ok_or_else(ApiError::unauthorized)?;
     let hash = digest(token);
-    let user = sqlx::query_as::<_,User>(
-        "SELECT u.id, u.email, u.display_name, u.role FROM users u JOIN sessions s ON u.id=s.user_id
-         WHERE s.token_hash=? AND s.expires_at>unixepoch() AND u.disabled_at IS NULL
-           AND u.activation_hash IS NULL AND u.must_change_password=0"
-    ).bind(&hash).fetch_optional(&pool).await?.ok_or_else(ApiError::unauthorized)?;
-    if !is_school_email(&user.email) {
-        return Err(ApiError::unauthorized());
-    }
+    let user = auth.lookup(&hash).await?;
     req.extensions_mut().insert(TokenHash(hash));
     req.extensions_mut().insert(user);
     Ok(next.run(req).await)
