@@ -47,4 +47,6 @@ APP_ENV=development cargo run --locked
 
 ## API
 
+模拟面试提供 `/interviews` 列表与创建、`/interviews/{id}` 详情、`/interviews/{id}/messages` 回答(SSE 流式返回面试官提问,第 5 个回答后生成反馈并结束面试);开发环境自带测试岗位并为 `dev-student` 预置能力词条。
+
 API 位于 `/api/v1`。认证会话采用 Bearer token。就业资讯支持公开浏览和提交岗位，学生技能档案及简历、AI 助手等功能按会话身份授权。

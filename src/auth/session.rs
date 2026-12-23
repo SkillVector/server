@@ -68,6 +68,8 @@ impl SessionAuth {
         .await?;
         self.developer_id = Some(id.into());
 
+        let mut student_id = String::new();
+        let mut recruiter_id = String::new();
         for (email, name, role) in [
             ("dev-student@cjlu.edu.cn", "开发学生", Role::Student),
             ("dev-teacher@cjlu.edu.cn", "开发教师", Role::Teacher),
@@ -78,11 +80,96 @@ impl SessionAuth {
                 "INSERT INTO users (id, email, password_hash, role, display_name, created_at, updated_at)
                  VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))",
             )
-            .bind(id)
+            .bind(&id)
             .bind(email)
             .bind(&hash)
             .bind(role)
             .bind(name)
+            .execute(&self.pool)
+            .await?;
+            match role {
+                Role::Student => student_id = id,
+                Role::Recruiter => recruiter_id = id,
+                Role::Teacher => {}
+            }
+        }
+        self.seed_development_samples(&student_id, &recruiter_id)
+            .await
+    }
+
+    /// Sample jobs and skill entries so mock interviews can be tried without setup.
+    #[cfg(debug_assertions)]
+    async fn seed_development_samples(
+        &self,
+        student_id: &str,
+        recruiter_id: &str,
+    ) -> Result<(), ApiError> {
+        for (company, title, location, description, contact, delivery) in [
+            (
+                "浙江数智科技有限公司",
+                "AI 应用开发实习生",
+                "杭州",
+                "参与大模型应用的后端开发与评测：熟悉 Python 或 Rust，了解常见提示词设计与检索增强方案；能够阅读英文技术文档并编写单元测试。有课程项目或竞赛经历者优先。",
+                "hr@shuzhi.example.com",
+                "https://jobs.example.com/shuzhi-ai-intern",
+            ),
+            (
+                "杭州云帆数据有限公司",
+                "数据分析实习生",
+                "杭州",
+                "负责业务数据的清洗、分析与可视化，支持周报与专题分析。要求熟练使用 SQL 与 Python（pandas），了解基础统计方法与 A/B 测试概念，能清晰表达分析结论。",
+                "campus@yunfan.example.com",
+                "campus@yunfan.example.com",
+            ),
+            (
+                "宁波智造软件有限公司",
+                "后端开发工程师（校招）",
+                "宁波",
+                "参与制造业务系统后端研发：掌握至少一门后端语言与关系型数据库设计，理解 HTTP 与缓存基础；具备良好的调试习惯和团队沟通能力。",
+                "recruit@zhizao.example.com",
+                "https://jobs.example.com/zhizao-backend",
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO jobs (id, created_by, company_name, title, location, description, contact, delivery)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(recruiter_id)
+            .bind(company)
+            .bind(title)
+            .bind(location)
+            .bind(description)
+            .bind(contact)
+            .bind(delivery)
+            .execute(&self.pool)
+            .await?;
+        }
+        for (name, description) in [
+            (
+                "Python 数据处理",
+                "熟练使用 Python 与 pandas 完成数据清洗与统计，在课程项目中处理过十万行招聘数据，并输出可视化分析报告。",
+            ),
+            (
+                "SQL 与数据库",
+                "能独立设计 SQLite / MySQL 表结构并编写多表查询，在小组项目中负责数据建模和索引优化。",
+            ),
+            (
+                "机器学习基础",
+                "掌握回归、分类与聚类常用算法，完成过基于 scikit-learn 的文本分类课程项目，测试集准确率约 0.85。",
+            ),
+            (
+                "团队协作与表达",
+                "担任课程项目组长，负责需求拆解与进度协调，并在结题答辩中主讲技术方案。",
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO skill_entries (id, user_id, name, description) VALUES (?, ?, ?, ?)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(student_id)
+            .bind(name)
+            .bind(description)
             .execute(&self.pool)
             .await?;
         }

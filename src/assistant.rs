@@ -1,4 +1,5 @@
 use crate::{
+    ai,
     auth::session::{Role, User},
     error::ApiError,
 };
@@ -12,10 +13,9 @@ use eventsource_stream::Eventsource;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
-use std::{convert::Infallible, env, time::Duration};
+use std::{convert::Infallible, time::Duration};
 use tokio_stream::{Stream, StreamExt};
 use uuid::Uuid;
-
 pub(crate) fn router() -> Router<SqlitePool> {
     Router::new()
         .route("/assistant/conversations", post(create))
@@ -65,7 +65,7 @@ async fn send(
         .fetch_optional(&pool)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    let upstream = if cfg!(debug_assertions) && env::var("APP_ENV").as_deref() == Ok("development") {
+    let upstream = if ai::is_development() {
         None
     } else {
         let history = sqlx::query_as(
@@ -109,7 +109,7 @@ fn reply(
                 if let Some(text) = chunk["choices"][0]["delta"]["content"].as_str() {
                     if !text.is_empty() {
                         answer.push_str(text);
-                        yield delta(text);
+                        yield ai::delta(text);
                     }
                 }
             }
@@ -117,7 +117,7 @@ fn reply(
             tokio::time::sleep(Duration::from_secs(4)).await;
             for ch in "这是测试环境中的固定 AI 模拟回复，用于验证 AI 对话、编辑和拖动填入功能。".chars() {
                 answer.push(ch);
-                yield delta(&answer[answer.len() - ch.len_utf8()..]);
+                yield ai::delta(&answer[answer.len() - ch.len_utf8()..]);
                 tokio::time::sleep(Duration::from_millis(35)).await;
             }
         }
@@ -134,31 +134,15 @@ fn reply(
     }
 }
 
-fn delta(text: &str) -> Event {
-    // JSON strings preserve leading spaces, empty lines and carriage returns across SSE frames.
-    Event::default()
-        .event("delta")
-        .json_data(text)
-        .expect("string serialization")
-}
 
 fn failed() -> ApiError {
-    ApiError::unavailable("AI 服务暂不可用，请稍后重试。")
+    ai::failed()
 }
 
 async fn complete(
     history: Vec<(String, String)>,
     question: &str,
 ) -> Result<reqwest::Response, ApiError> {
-    let setting = |name| {
-        env::var(name)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .ok_or_else(|| ApiError::unavailable("管理员尚未配置 AI 服务。"))
-    };
-    let endpoint = setting("AI_CHAT_URL")?;
-    let key = setting("AI_API_KEY")?;
-    let model = setting("AI_MODEL")?;
     let mut messages = vec![
         json!({"role":"system","content":"你是智向，帮助师生进行职业规划、技能评估和面试准备。"}),
     ];
@@ -167,18 +151,5 @@ async fn complete(
         messages.push(json!({"role":"assistant","content":a}));
     }
     messages.push(json!({"role":"user","content":question}));
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| failed())?;
-    client
-        .post(endpoint)
-        .bearer_auth(key)
-        .header("Accept", "text/event-stream")
-        .json(&json!({"model":model,"messages":messages,"stream":true}))
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|_| failed())
+    ai::stream(messages).await
 }
