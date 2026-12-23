@@ -15,6 +15,7 @@ use crate::{
     db::Database,
     error::ApiError,
     jobs,
+    interviews,
     mail::Invitations,
     request_id::attach_request_id,
     skill_entries, students,
@@ -113,6 +114,7 @@ pub fn router(state: AppState) -> Router {
         .merge(accounts::router())
         .merge(jobs::router())
         .merge(assistant::router())
+        .merge(interviews::router())
         .merge(skill_entries::router())
         .layer(middleware::from_fn_with_state(
             state.auth,

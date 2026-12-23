@@ -1,4 +1,5 @@
 mod accounts;
+mod ai;
 mod activation;
 mod admin;
 mod admin_accounts;
@@ -12,5 +13,6 @@ mod error;
 mod jobs;
 mod mail;
 mod request_id;
+mod interviews;
 mod skill_entries;
 mod students;
