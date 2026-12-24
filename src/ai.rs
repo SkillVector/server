@@ -1,7 +1,9 @@
 use std::{env, time::Duration};
 
 use axum::response::sse::Event;
+use eventsource_stream::Eventsource;
 use serde_json::{json, Value};
+use tokio_stream::StreamExt;
 
 use crate::error::ApiError;
 
@@ -46,4 +48,27 @@ pub(crate) fn delta(text: &str) -> Event {
         .event("delta")
         .json_data(text)
         .expect("string serialization")
+}
+
+/// Reads a streaming chat completion to completion and returns its full text.
+pub(crate) async fn collect(response: reqwest::Response) -> Result<String, ApiError> {
+    let mut events = response.bytes_stream().eventsource();
+    let mut text = String::new();
+    loop {
+        let event = events.next().await.ok_or_else(failed)?.map_err(|_| failed())?;
+        if event.data.trim() == "[DONE]" {
+            break;
+        }
+        let chunk: Value = serde_json::from_str(&event.data).map_err(|_| failed())?;
+        if event.event == "error" || !chunk["error"].is_null() {
+            return Err(failed());
+        }
+        if let Some(part) = chunk["choices"][0]["delta"]["content"].as_str() {
+            text.push_str(part);
+        }
+    }
+    if text.trim().is_empty() {
+        return Err(failed());
+    }
+    Ok(text)
 }
