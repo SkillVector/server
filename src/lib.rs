@@ -13,6 +13,8 @@ mod error;
 mod jobs;
 mod mail;
 mod request_id;
+mod resumes;
 mod interviews;
 mod skill_entries;
 mod students;
+mod talent;

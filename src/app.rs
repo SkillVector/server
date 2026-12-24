@@ -18,7 +18,7 @@ use crate::{
     interviews,
     mail::Invitations,
     request_id::attach_request_id,
-    skill_entries, students,
+    resumes, skill_entries, students, talent,
 };
 
 #[cfg(debug_assertions)]
@@ -116,6 +116,8 @@ pub fn router(state: AppState) -> Router {
         .merge(assistant::router())
         .merge(interviews::router())
         .merge(skill_entries::router())
+        .merge(resumes::router())
+        .merge(talent::router())
         .layer(middleware::from_fn_with_state(
             state.auth,
             session::authenticate,
