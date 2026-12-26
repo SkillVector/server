@@ -44,11 +44,16 @@ impl AdminKey {
     }
 }
 
-pub(crate) fn router(pool: SqlitePool, key: AdminKey, invitations: Invitations) -> Router {
+pub(crate) fn router(
+    pool: SqlitePool,
+    key: AdminKey,
+    invitations: Invitations,
+    auth: crate::auth::session::SessionAuth,
+) -> Router {
     admin_accounts::router()
         .layer(axum::Extension(invitations))
         .route("/admin/login", post(async || StatusCode::NO_CONTENT))
-        .route_layer(middleware::from_fn_with_state(key, authenticate))
+        .route_layer(middleware::from_fn_with_state((key, auth), authenticate))
         .layer(DefaultBodyLimit::max(4096))
         .with_state(pool)
         .route("/admin", get(async || Html(include_str!("admin.html"))))
@@ -67,7 +72,7 @@ pub(crate) fn router(pool: SqlitePool, key: AdminKey, invitations: Invitations) 
 }
 
 async fn authenticate(
-    State(key): State<AdminKey>,
+    State((key, _auth)): State<(AdminKey, crate::auth::session::SessionAuth)>,
     request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
@@ -78,6 +83,9 @@ async fn authenticate(
         .and_then(|value| value.strip_prefix("Bearer "))
         .ok_or_else(ApiError::unauthorized)?;
     if !key.matches(token) {
+        #[cfg(debug_assertions)]
+        _auth.require_developer(token).await?;
+        #[cfg(not(debug_assertions))]
         return Err(ApiError::unauthorized());
     }
     Ok(next.run(request).await)

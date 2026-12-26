@@ -56,10 +56,15 @@ pub struct Control {
     path: PathBuf,
     _lock: File,
     key: AdminKey,
+    #[cfg(debug_assertions)]
+    dev_password: Option<skillvector_server::app::DevPassword>,
 }
 
 impl Control {
-    pub fn bind(key: AdminKey) -> io::Result<Self> {
+    pub fn bind(
+        key: AdminKey,
+        #[cfg(debug_assertions)] dev_password: Option<skillvector_server::app::DevPassword>,
+    ) -> io::Result<Self> {
         let dir = directory(true)?;
         // Serialize startup and stale socket removal, including after SIGKILL.
         let lock = File::options()
@@ -80,6 +85,8 @@ impl Control {
             path,
             _lock: lock,
             key,
+            #[cfg(debug_assertions)]
+            dev_password,
         })
     }
 
@@ -99,6 +106,16 @@ impl Control {
                 self.key.rotate();
                 stream.write_all(b"OK").await
             }
+            #[cfg(debug_assertions)]
+            b'D' => {
+                let Some(password) = &self.dev_password else {
+                    stream.write_u16(0).await?;
+                    return Ok(());
+                };
+                let len = u16::try_from(password.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+                stream.write_u16(len).await?;
+                stream.write_all(password.as_bytes()).await
+            }
             _ => Err(io::ErrorKind::InvalidInput.into()),
         }
     }
@@ -108,6 +125,40 @@ impl Drop for Control {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
+}
+
+#[cfg(debug_assertions)]
+pub async fn show_dev_password() -> io::Result<()> {
+    use std::io::IsTerminal;
+
+    if !io::stdout().is_terminal() {
+        return Err(io::Error::other("use a private terminal"));
+    }
+    let path = directory(false)?.join("control.sock");
+    timeout(TIMEOUT, async {
+        let mut stream = UnixStream::connect(path).await?;
+        check_peer(&stream)?;
+        stream.write_u8(b'D').await?;
+        // Account passwords contain at most 128 UTF-8 characters.
+        let len = usize::from(
+            stream
+                .read_u16()
+                .await
+                .map_err(|_| io::Error::other("command unavailable on this server"))?,
+        );
+        if len == 0 {
+            return Err(io::Error::other("development password unavailable"));
+        }
+        let mut buf = Zeroizing::new([0u8; 128 * 4]);
+        let bytes = buf.get_mut(..len).ok_or(io::ErrorKind::InvalidData)?;
+        stream.read_exact(bytes).await?;
+        let password = std::str::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData)?;
+        if password.contains(char::is_control) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        writeln!(io::stdout().lock(), "{password}")
+    })
+    .await?
 }
 
 pub async fn command(action: OsString) -> io::Result<()> {
@@ -146,3 +197,4 @@ pub async fn command(action: OsString) -> io::Result<()> {
     })
     .await?
 }
+

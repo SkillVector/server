@@ -12,6 +12,8 @@ pub struct Config {
     pub admin: Option<AdminConfig>,
     pub database_url: String,
     pub oidc: OidcConfig,
+    #[cfg(debug_assertions)]
+    pub(crate) development: bool,
 }
 
 pub struct AdminConfig {
@@ -55,8 +57,25 @@ impl Config {
         let bind_address: SocketAddr = bind_address
             .parse()
             .map_err(ConfigError::InvalidBindAddress)?;
-        let database_url =
-            env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite://skillvector.db".into());
+        let admin = AdminConfig::from_env()?;
+        let development = match env::var("APP_ENV").as_deref() {
+            Err(env::VarError::NotPresent) | Ok("production") => false,
+            Ok("development") if cfg!(debug_assertions) => true,
+            _ => return Err(ConfigError::InvalidEnvironment),
+        };
+        if development
+            && (!bind_address.ip().is_loopback()
+                || admin
+                    .as_ref()
+                    .is_some_and(|a| !a.bind_address.ip().is_loopback()))
+        {
+            return Err(ConfigError::DevelopmentAddress);
+        }
+        let database_url = if development {
+            "sqlite::memory:".into()
+        } else {
+            env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite://skillvector.db".into())
+        };
 
         if database_url.trim().is_empty() {
             return Err(ConfigError::EmptyDatabaseUrl);
@@ -71,8 +90,12 @@ impl Config {
         let client_id = env::var("OIDC_CLIENT_ID").unwrap_or_else(|_| "skillvector-web".into());
         let redirect_uri = env::var("OIDC_REDIRECT_URI")
             .unwrap_or_else(|_| "http://127.0.0.1:5173/oidc/callback".into());
-        let private_key_path = env::var("OIDC_PRIVATE_KEY_PATH")
-            .unwrap_or_else(|_| "./data/oidc-signing-key.pem".into());
+        let private_key_path = if development {
+            "./data/oidc-development.pem".into()
+        } else {
+            env::var("OIDC_PRIVATE_KEY_PATH")
+                .unwrap_or_else(|_| "./data/oidc-signing-key.pem".into())
+        };
 
         if client_id.trim().is_empty() {
             return Err(ConfigError::EmptyClientId);
@@ -91,7 +114,9 @@ impl Config {
 
         Ok(Self {
             bind_address,
-            admin: AdminConfig::from_env()?,
+            admin,
+            #[cfg(debug_assertions)]
+            development,
             database_url,
             oidc: OidcConfig {
                 issuer_url,
@@ -132,6 +157,10 @@ pub(crate) fn validate_absolute_url(value: &str) -> Result<url::Url, url::ParseE
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    #[error("APP_ENV must be production (default) or development (debug builds only)")]
+    InvalidEnvironment,
+    #[error("development requires loopback addresses for both listeners")]
+    DevelopmentAddress,
     #[error("BIND_ADDRESS must be a valid socket address")]
     InvalidBindAddress(#[source] std::net::AddrParseError),
     #[error("ADMIN_BIND_ADDRESS must be a loopback or private IP address with a port")]

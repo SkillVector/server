@@ -12,4 +12,5 @@ mod error;
 mod jobs;
 mod mail;
 mod request_id;
+mod skill_entries;
 mod students;

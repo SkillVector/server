@@ -26,12 +26,19 @@ pub(super) fn start(
     address: SocketAddr,
     admin: Option<(SocketAddr, AdminKey)>,
     exit: watch::Sender<()>,
+    #[cfg(debug_assertions)] dev_password: Option<skillvector_server::app::DevPassword>,
 ) -> io::Result<()> {
     // A blocking terminal read must not hold up Tokio shutdown on SIGTERM.
     thread::Builder::new()
         .name("console".into())
         .spawn(move || {
-            if let Err(error) = run(address, admin, exit) {
+            if let Err(error) = run(
+                address,
+                admin,
+                exit,
+                #[cfg(debug_assertions)]
+                dev_password,
+            ) {
                 tracing::warn!(%error, "console disconnected");
             }
         })?;
@@ -71,6 +78,7 @@ fn run(
     address: SocketAddr,
     admin: Option<(SocketAddr, AdminKey)>,
     exit: watch::Sender<()>,
+    #[cfg(debug_assertions)] dev_password: Option<skillvector_server::app::DevPassword>,
 ) -> io::Result<()> {
     let mut out = io::stdout();
     let mut line = String::new();
@@ -94,6 +102,10 @@ fn run(
                     writeln!(out, "  admin-key show   显示当前管理员密钥")?;
                     writeln!(out, "  admin-key reset  立即更换管理员密钥，旧密钥失效")?;
                 }
+                #[cfg(debug_assertions)]
+                if dev_password.is_some() {
+                    writeln!(out, "  dev-password show  显示当前开发者密码")?;
+                }
                 writeln!(out, "  exit             停止服务并退出")?;
             }
             (Some("status"), None, _) => {
@@ -103,6 +115,10 @@ fn run(
                 } else {
                     writeln!(out, "管理后台未启用。")?;
                 }
+            }
+            #[cfg(debug_assertions)]
+            (Some("dev-password"), Some("show"), None) if dev_password.is_some() => {
+                writeln!(out.lock(), "{}", dev_password.as_ref().unwrap().as_str())?;
             }
             (Some("admin-key"), Some(action @ ("show" | "reset")), None) => {
                 let Some((_, key)) = &admin else {

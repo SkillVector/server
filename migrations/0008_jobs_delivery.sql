@@ -1,0 +1,1 @@
+ALTER TABLE jobs ADD COLUMN delivery TEXT NOT NULL DEFAULT '未指定';

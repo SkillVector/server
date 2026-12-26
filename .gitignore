@@ -29,4 +29,6 @@ rustc-ice-*.txt
 *.db-shm
 *.db-wal
 /data/oidc-signing-key.pem
+/data/oidc-development.pem
+/data/dev-account-password
 /data/admin-run/

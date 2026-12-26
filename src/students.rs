@@ -46,11 +46,12 @@ async fn list(
         return Err(ApiError::forbidden());
     }
     let students = sqlx::query_as::<_, Student>(
-        "SELECT id, display_name, student_no, email, disabled_at IS NOT NULL AS disabled,
+        "SELECT id, display_name, coalesce(student_no, '') AS student_no, email, disabled_at IS NOT NULL AS disabled,
                 must_change_password
-         FROM users WHERE teacher_id = ? AND role = 'student' ORDER BY student_no",
+         FROM users WHERE (teacher_id = ? OR ?) AND role = 'student' ORDER BY student_no",
     )
     .bind(&user.id)
+    .bind(user.developer)
     .fetch_all(&pool)
     .await?;
     Ok(Json(students))
@@ -242,11 +243,12 @@ async fn set_disabled(
     let updated = sqlx::query(
         "UPDATE users SET disabled_at = CASE WHEN ? THEN datetime('now') ELSE NULL END,
                           updated_at = datetime('now')
-         WHERE id = ? AND role = 'student' AND teacher_id = ?",
+         WHERE id = ? AND role = 'student' AND (teacher_id = ? OR ?)",
     )
     .bind(status.disabled)
     .bind(&id)
     .bind(&user.id)
+    .bind(user.developer)
     .execute(&mut *tx)
     .await?;
     if updated.rows_affected() == 0 {
