@@ -6,7 +6,6 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::{Executor, Sqlite, SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
 use crate::{
@@ -17,11 +16,12 @@ use crate::{
         session::{normalize_email, Role},
     },
     config::validate_absolute_url,
+    db::{is_unique, query, query_as, Database, Executor, Param, Record, Transaction},
     error::ApiError,
     mail::Invitations,
 };
 
-pub(crate) fn router() -> Router<SqlitePool> {
+pub(crate) fn router() -> Router<Database> {
     Router::new()
         .route("/admin/settings", get(settings).put(save_settings))
         .route("/admin/accounts", get(list).post(create))
@@ -30,7 +30,7 @@ pub(crate) fn router() -> Router<SqlitePool> {
 }
 
 async fn settings(
-    State(pool): State<SqlitePool>,
+    State(pool): State<Database>,
     Extension(mail): Extension<Invitations>,
 ) -> Result<Json<Value>, ApiError> {
     Ok(Json(
@@ -45,7 +45,7 @@ struct Settings {
 }
 
 async fn save_settings(
-    State(pool): State<SqlitePool>,
+    State(pool): State<Database>,
     Json(input): Json<Settings>,
 ) -> Result<StatusCode, ApiError> {
     let url = validate_absolute_url(input.frontend_url.trim()).map_err(|_| {
@@ -53,7 +53,7 @@ async fn save_settings(
             "请填写完整的 HTTPS 登录地址，不含用户名、密码或 # 片段。本机开发可用 HTTP。",
         )
     })?;
-    sqlx::query(
+    query(
         "INSERT INTO login_settings (id, frontend_url) VALUES (1, ?)
                  ON CONFLICT(id) DO UPDATE SET frontend_url=excluded.frontend_url",
     )
@@ -71,7 +71,7 @@ struct Search {
     page: Option<u32>,
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, Deserialize, sqlx::FromRow)]
 struct Account {
     id: String,
     display_name: String,
@@ -85,6 +85,8 @@ struct Account {
     must_change_password: bool,
 }
 
+impl Record for Account {}
+
 #[derive(Serialize)]
 struct AccountPage {
     accounts: Vec<Account>,
@@ -92,20 +94,31 @@ struct AccountPage {
 }
 
 async fn list(
-    State(pool): State<SqlitePool>,
-    Query(search): Query<Search>,
+    State(pool): State<Database>,
+    Query(mut search): Query<Search>,
 ) -> Result<Json<AccountPage>, ApiError> {
     const SIZE: i64 = 20;
     let offset = i64::from(search.page.unwrap_or(1).saturating_sub(1)) * SIZE;
-    let mut accounts = sqlx::query_as::<_, Account>(
+    search.q.make_ascii_lowercase();
+    let q = search.q.trim();
+    let mut accounts = query_as::<Account>(
         "SELECT id, display_name, email, role, student_no, created_at, must_change_password,
                 disabled_at IS NOT NULL AS disabled, activation_hash IS NOT NULL AS pending,
-                coalesce(activation_expires_at <= unixepoch(), 0) AS expired
-         FROM users WHERE (?1 IS NULL OR role = ?1) AND
-             (?2 = '' OR instr(lower(display_name), ?2) OR instr(lower(email), ?2) OR instr(lower(student_no), ?2))
-         ORDER BY created_at DESC, rowid DESC LIMIT ?3 OFFSET ?4",
-    ).bind(search.role).bind(search.q.trim().to_ascii_lowercase()).bind(SIZE + 1).bind(offset)
-        .fetch_all(&pool).await?;
+                coalesce(activation_expires_at <= unixepoch(), FALSE) AS expired
+         FROM users WHERE role = coalesce(?, role) AND
+             (? = '' OR instr(lower(display_name), ?) > 0 OR instr(lower(email), ?) > 0
+                      OR instr(lower(student_no), ?) > 0)
+         ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?",
+    )
+    .bind(search.role.map_or(Param::Null, Param::from))
+    .bind(q)
+    .bind(q)
+    .bind(q)
+    .bind(q)
+    .bind(SIZE + 1)
+    .bind(offset)
+    .fetch_all(&pool)
+    .await?;
     let more = accounts.len() > SIZE as usize;
     accounts.truncate(SIZE as usize);
     Ok(Json(AccountPage { accounts, more }))
@@ -131,7 +144,7 @@ impl Input {
 }
 
 async fn invitation<'a>(
-    pool: impl Executor<'a, Database = Sqlite>,
+    pool: impl Into<Executor<'a>>,
     mail: &Invitations,
 ) -> Result<String, ApiError> {
     if !mail.configured() {
@@ -143,8 +156,16 @@ async fn invitation<'a>(
     Ok(random_secret())
 }
 
+fn account_error(err: sqlx::Error) -> ApiError {
+    if is_unique(&err) {
+        ApiError::conflict("该邮箱已有账号。")
+    } else {
+        err.into()
+    }
+}
+
 async fn create(
-    State(pool): State<SqlitePool>,
+    State(pool): State<Database>,
     Extension(mail): Extension<Invitations>,
     body: Result<Json<Input>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
@@ -154,11 +175,10 @@ async fn create(
     }
     let token = invitation(&pool, &mail).await?;
     let id = Uuid::new_v4().to_string();
-    let saved = sqlx::query(
+    query(
         "INSERT INTO users (id, display_name, email, role, password_hash, activation_hash,
                            activation_expires_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, '', ?, unixepoch()+86400, datetime('now'), datetime('now'))
-         ON CONFLICT(email) DO NOTHING",
+         VALUES (?, ?, ?, ?, '', ?, unixepoch()+86400, datetime('now'), datetime('now'))",
     )
     .bind(&id)
     .bind(input.display_name.trim())
@@ -166,53 +186,63 @@ async fn create(
     .bind(input.role)
     .bind(digest(&token))
     .execute(&pool)
-    .await?;
-    if saved.rows_affected() == 0 {
-        return Err(ApiError::conflict("该邮箱已有账号。"));
-    }
+    .await
+    .map_err(account_error)?;
     // SMTP runs after commit: a failed delivery leaves a visible, resendable account.
     mail.send(&input.email, &token).await?;
     Ok((StatusCode::CREATED, Json(json!({"id": id}))))
 }
 
 async fn resend(
-    State(pool): State<SqlitePool>,
+    State(pool): State<Database>,
     Extension(mail): Extension<Invitations>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let token = invitation(&pool, &mail).await?;
-    let email: String = sqlx::query_scalar(
+    let mut tx = pool.begin_write().await?;
+    let updated = query(
         "UPDATE users SET activation_hash=?, activation_expires_at=unixepoch()+86400, updated_at=datetime('now')
-         WHERE id=? AND activation_hash IS NOT NULL AND disabled_at IS NULL RETURNING email",
-    ).bind(digest(&token)).bind(id).fetch_optional(&pool).await?
-        .ok_or_else(|| ApiError::conflict("只能给未停用的待激活账号重发邮件。"))?;
+         WHERE id=? AND activation_hash IS NOT NULL AND disabled_at IS NULL",
+    )
+    .bind(digest(&token))
+    .bind(&id)
+    .execute(&mut tx)
+    .await?;
+    if updated == 0 {
+        return Err(ApiError::conflict("只能给未停用的待激活账号重发邮件。"));
+    }
+    let (email,) = query_as::<(String,)>("SELECT email FROM users WHERE id=?")
+        .bind(id)
+        .fetch_one(&mut tx)
+        .await?;
+    tx.commit().await?;
     mail.send(&email, &token).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn detach_users(conn: &mut SqliteConnection, id: &str) -> Result<(), ApiError> {
-    sqlx::query("UPDATE users SET teacher_id=NULL, updated_at=datetime('now') WHERE teacher_id=?")
+async fn detach_users(tx: &mut Transaction, id: &str) -> Result<(), ApiError> {
+    query("UPDATE users SET teacher_id=NULL, updated_at=datetime('now') WHERE teacher_id=?")
         .bind(id)
-        .execute(conn)
+        .execute(tx)
         .await?;
     Ok(())
 }
 
 async fn update(
-    State(pool): State<SqlitePool>,
+    State(pool): State<Database>,
     Extension(mail): Extension<Invitations>,
     Path(id): Path<String>,
     body: Result<Json<Input>, JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
     let input = Input::parse(body)?;
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let (email_changed, role_changed, was_disabled): (bool, bool, bool) = sqlx::query_as(
-        "SELECT email != ?, role != ?, disabled_at IS NOT NULL FROM users WHERE id=?",
+    let mut tx = pool.begin_write().await?;
+    let (email_changed, role_changed, was_disabled): (bool, bool, bool) = query_as(
+        "SELECT lower(email) != ?, role != ?, disabled_at IS NOT NULL FROM users WHERE id=? FOR UPDATE",
     )
     .bind(&input.email)
     .bind(input.role)
     .bind(&id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut tx)
     .await?
     .ok_or_else(ApiError::not_found)?;
     let disabled = input.disabled.unwrap_or(was_disabled);
@@ -221,7 +251,7 @@ async fn update(
             "请先取消停用，再向新邮箱发送激活邮件。",
         ));
     }
-    sqlx::query(
+    query(
         "UPDATE users SET display_name=?, email=?, role=?, updated_at=datetime('now'),
                 disabled_at=CASE WHEN ? THEN coalesce(disabled_at,datetime('now')) END,
                 teacher_id=CASE WHEN ? THEN NULL ELSE teacher_id END
@@ -233,36 +263,31 @@ async fn update(
     .bind(disabled)
     .bind(role_changed)
     .bind(&id)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
-    .map_err(|err| match err {
-        sqlx::Error::Database(e) if e.is_unique_violation() => {
-            ApiError::conflict("该邮箱已有账号。")
-        }
-        other => other.into(),
-    })?;
+    .map_err(account_error)?;
     if role_changed {
         detach_users(&mut tx, &id).await?;
     }
     if email_changed || role_changed || disabled {
-        sqlx::query("DELETE FROM sessions WHERE user_id=?")
+        query("DELETE FROM sessions WHERE user_id=?")
             .bind(&id)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await?;
-        sqlx::query("DELETE FROM oidc_authorization_codes WHERE user_id=?")
+        query("DELETE FROM oidc_authorization_codes WHERE user_id=?")
             .bind(&id)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await?;
     }
     let token = if email_changed {
-        let token = invitation(&mut *tx, &mail).await?;
-        sqlx::query(
-            "UPDATE users SET password_hash='', must_change_password=0, email_verified_at=NULL,
+        let token = invitation(&mut tx, &mail).await?;
+        query(
+            "UPDATE users SET password_hash='', must_change_password=FALSE, email_verified_at=NULL,
                     activation_hash=?, activation_expires_at=unixepoch()+86400 WHERE id=?",
         )
         .bind(digest(&token))
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await?;
         Some(token)
     } else {
@@ -276,20 +301,20 @@ async fn update(
 }
 
 async fn remove(
-    State(pool): State<SqlitePool>,
+    State(pool): State<Database>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_write().await?;
     detach_users(&mut tx, &id).await?;
-    sqlx::query("DELETE FROM jobs WHERE created_by=?")
+    query("DELETE FROM jobs WHERE created_by=?")
         .bind(&id)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await?;
-    let deleted = sqlx::query("DELETE FROM users WHERE id=?")
+    let deleted = query("DELETE FROM users WHERE id=?")
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await?;
-    if deleted.rows_affected() == 0 {
+    if deleted == 0 {
         return Err(ApiError::not_found());
     }
     tx.commit().await?;

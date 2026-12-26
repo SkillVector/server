@@ -32,3 +32,4 @@ rustc-ice-*.txt
 /data/oidc-development.pem
 /data/dev-account-password
 /data/admin-run/
+/data/database.json*

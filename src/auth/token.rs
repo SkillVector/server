@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
 use super::{digest, random_secret, unix_timestamp, OidcError, OidcProvider};
+use crate::db::{query, query_as, Record};
 
 const TOKEN_TTL_SECONDS: i64 = 600;
 const ACCESS_TOKEN_TYPE: &str = "at+jwt";
@@ -27,14 +28,18 @@ pub(super) struct TokenForm {
     client_assertion_type: Option<String>,
 }
 
-#[derive(FromRow)]
+#[derive(FromRow, Deserialize)]
 struct Grant {
     user_id: String,
-    email: String,
+    client_id: String,
+    redirect_uri: String,
+    code_challenge: String,
     scope: String,
     nonce: Option<String>,
     created_at: i64,
 }
+
+impl Record for Grant {}
 
 pub(super) async fn token(
     State(provider): State<Arc<OidcProvider>>,
@@ -73,29 +78,51 @@ pub(super) async fn token(
         return Err(OidcError::InvalidGrant);
     }
 
-    // Make the conditional UPDATE the first statement so competing redemptions serialize
-    // as writers. A failed exchange (including either signature) rolls back on drop.
-    let mut tx = provider.pool.begin().await?;
-    let grant: Grant = sqlx::query_as(
-        "UPDATE oidc_authorization_codes SET consumed_at = unixepoch() \
-         WHERE code_hash = ? AND client_id = ? AND redirect_uri = ? AND code_challenge = ? \
-           AND consumed_at IS NULL AND expires_at > unixepoch() \
-           AND EXISTS (SELECT 1 FROM users WHERE users.id = oidc_authorization_codes.user_id \
-                       AND users.disabled_at IS NULL AND users.activation_hash IS NULL) \
-         RETURNING user_id, scope, nonce, created_at, \
-            (SELECT email FROM users WHERE id = oidc_authorization_codes.user_id) AS email",
+    let code_hash = digest(code);
+    let mut tx = provider.pool.begin_write().await?;
+    // Lock the account before the code, in the same order as account revocation.
+    let (user_id, email) = query_as::<(String, String)>(
+        "SELECT id, email FROM users
+         WHERE id = (SELECT user_id FROM oidc_authorization_codes WHERE code_hash = ?)
+           AND disabled_at IS NULL AND activation_hash IS NULL AND must_change_password = FALSE
+           AND role IN ('student','teacher','recruiter') FOR UPDATE",
     )
-    .bind(digest(code))
-    .bind(client_id)
-    .bind(redirect_uri)
-    .bind(digest(verifier))
-    .fetch_optional(&mut *tx)
+    .bind(&code_hash)
+    .fetch_optional(&mut tx)
     .await?
     .ok_or(OidcError::InvalidGrant)?;
-
-    if !super::session::is_school_email(&grant.email) {
+    if !super::session::is_school_email(&email) {
         return Err(OidcError::InvalidGrant);
     }
+    let grant = query_as::<Grant>(
+        "SELECT user_id, client_id, redirect_uri, code_challenge, scope, nonce, created_at
+         FROM oidc_authorization_codes WHERE code_hash = ? AND user_id = ?
+           AND consumed_at IS NULL AND expires_at > unixepoch() FOR UPDATE",
+    )
+    .bind(&code_hash)
+    .bind(&user_id)
+    .fetch_optional(&mut tx)
+    .await?
+    .ok_or(OidcError::InvalidGrant)?;
+    // Opaque protocol values require exact comparisons regardless of collation.
+    if grant.user_id != user_id
+        || grant.client_id != client_id
+        || grant.redirect_uri != redirect_uri
+        || grant.code_challenge != digest(verifier)
+    {
+        return Err(OidcError::InvalidGrant);
+    }
+    let consumed = query(
+        "UPDATE oidc_authorization_codes SET consumed_at = unixepoch()
+         WHERE code_hash = ? AND consumed_at IS NULL AND expires_at > unixepoch()",
+    )
+    .bind(code_hash)
+    .execute(&mut tx)
+    .await?;
+    if consumed != 1 {
+        return Err(OidcError::InvalidGrant);
+    }
+    // Commit only after both signatures succeed.
     let tokens = issue_tokens(&provider, &grant)?;
     tx.commit().await?;
     Ok(no_store(tokens))
@@ -235,9 +262,10 @@ pub(super) async fn userinfo(
     }
     let claims = token.claims;
     let scopes = claims.scope.split(' ');
-    let (email, name, verified): (String, Option<String>, bool) = sqlx::query_as(
+    let (email, name, verified): (String, Option<String>, bool) = query_as(
         "SELECT email, CASE WHEN ? THEN display_name END, email_verified_at IS NOT NULL \
-         FROM users WHERE id = ? AND disabled_at IS NULL AND activation_hash IS NULL",
+         FROM users WHERE id = ? AND disabled_at IS NULL AND activation_hash IS NULL \
+           AND must_change_password = FALSE AND role IN ('student','teacher','recruiter')",
     )
     .bind(scopes.clone().any(|s| s == "profile"))
     .bind(&claims.sub)

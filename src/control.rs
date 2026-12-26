@@ -4,14 +4,15 @@ use std::{
     ffi::OsString,
     fs::{self, File},
     io::{self, Write},
+    net::SocketAddr,
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
     path::PathBuf,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use skillvector_server::AdminKey;
+use skillvector_server::{app::Diagnostics, AdminKey};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     time::timeout,
 };
@@ -56,6 +57,10 @@ pub struct Control {
     path: PathBuf,
     _lock: File,
     key: AdminKey,
+    address: SocketAddr,
+    admin_address: SocketAddr,
+    started: Instant,
+    diagnostics: Diagnostics,
     #[cfg(debug_assertions)]
     dev_password: Option<skillvector_server::app::DevPassword>,
 }
@@ -63,6 +68,9 @@ pub struct Control {
 impl Control {
     pub fn bind(
         key: AdminKey,
+        address: SocketAddr,
+        admin_address: SocketAddr,
+        diagnostics: Diagnostics,
         #[cfg(debug_assertions)] dev_password: Option<skillvector_server::app::DevPassword>,
     ) -> io::Result<Self> {
         let dir = directory(true)?;
@@ -85,6 +93,10 @@ impl Control {
             path,
             _lock: lock,
             key,
+            address,
+            admin_address,
+            started: Instant::now(),
+            diagnostics,
             #[cfg(debug_assertions)]
             dev_password,
         })
@@ -92,15 +104,60 @@ impl Control {
 
     pub async fn serve(&self) -> io::Result<()> {
         loop {
-            let (mut stream, _) = self.listener.accept().await?;
+            let (stream, _) = self.listener.accept().await?;
             // Client disconnects and timeouts must not stop either HTTP server.
-            let _ = timeout(TIMEOUT, self.handle(&mut stream)).await;
+            let _ = timeout(TIMEOUT, self.handle(stream)).await;
         }
     }
 
-    async fn handle(&self, stream: &mut UnixStream) -> io::Result<()> {
-        check_peer(stream)?;
+    async fn handle(&self, mut stream: UnixStream) -> io::Result<()> {
+        check_peer(&stream)?;
         match stream.read_u8().await? {
+            b'L' => {
+                // Only long-lived subscriptions leave the serial command loop.
+                if self.diagnostics.requests.receiver_count() >= 16 {
+                    return Err(io::Error::other("too many log subscribers"));
+                }
+                let mut events = self.diagnostics.requests.subscribe();
+                stream.write_all(b"OK").await?;
+                tokio::spawn(async move {
+                    use tokio::sync::broadcast::error::RecvError;
+                    loop {
+                        let line = tokio::select! {
+                            _ = stream.read_u8() => break,
+                            event = events.recv() => match event {
+                                Ok(line) => line,
+                                Err(RecvError::Lagged(n)) => format!("已跳过 {n} 条请求日志\n").into(),
+                                Err(RecvError::Closed) => break,
+                            }
+                        };
+                        if !matches!(
+                            timeout(TIMEOUT, stream.write_all(line.as_bytes())).await,
+                            Ok(Ok(()))
+                        ) {
+                            break;
+                        }
+                    }
+                });
+                Ok(())
+            }
+            b'I' => {
+                let ready = timeout(Duration::from_secs(1), self.diagnostics.ready()).await;
+                let db = if matches!(ready, Ok(true)) {
+                    "就绪"
+                } else {
+                    "不可用"
+                };
+                let status = format!(
+                    "服务运行中  PID {}  已运行 {} 秒  数据库{db}\n业务 API：http://{}/api/v1\n管理后台：http://{}/admin",
+                    std::process::id(), self.started.elapsed().as_secs(), self.address, self.admin_address
+                );
+                stream.write_all(status.as_bytes()).await
+            }
+            b'T' => {
+                let stats = self.diagnostics.stats().await.map_err(io::Error::other)?;
+                stream.write_all(stats.as_bytes()).await
+            }
             b'S' => stream.write_all(self.key.snapshot().as_slice()).await,
             b'R' => {
                 self.key.rotate();
@@ -127,6 +184,63 @@ impl Drop for Control {
     }
 }
 
+async fn connect(operation: u8) -> io::Result<UnixStream> {
+    let path = directory(false)?.join("control.sock");
+    let mut stream = UnixStream::connect(path).await?;
+    check_peer(&stream)?;
+    stream.write_u8(operation).await?;
+    Ok(stream)
+}
+
+async fn report(operation: u8) -> io::Result<String> {
+    timeout(TIMEOUT, async {
+        let stream = connect(operation).await?;
+        let mut text = String::new();
+        stream.take(4096).read_to_string(&mut text).await?;
+        if text.is_empty()
+            || text.len() == 4096
+            || text.contains(|c: char| c.is_control() && c != '\n')
+        {
+            return Err(io::Error::other(
+                "服务未返回有效报告，请检查后端版本和数据库。",
+            ));
+        }
+        Ok(text)
+    })
+    .await?
+}
+
+pub async fn status() -> io::Result<String> {
+    report(b'I').await
+}
+
+pub async fn stats() -> io::Result<String> {
+    report(b'T').await
+}
+
+pub async fn logs() -> io::Result<()> {
+    let stream = timeout(TIMEOUT, async {
+        let mut stream = connect(b'L').await?;
+        let mut ack = [0; 2];
+        stream.read_exact(&mut ack).await?;
+        if &ack != b"OK" {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok::<_, io::Error>(stream)
+    })
+    .await??;
+    println!("实时请求日志，按回车或 Ctrl+C 返回。");
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).await? == 0 {
+            return Err(io::Error::other("日志连接已断开。"));
+        }
+        io::stdout().write_all(line.as_bytes())?;
+    }
+}
+
 #[cfg(debug_assertions)]
 pub async fn show_dev_password() -> io::Result<()> {
     use std::io::IsTerminal;
@@ -134,11 +248,8 @@ pub async fn show_dev_password() -> io::Result<()> {
     if !io::stdout().is_terminal() {
         return Err(io::Error::other("use a private terminal"));
     }
-    let path = directory(false)?.join("control.sock");
     timeout(TIMEOUT, async {
-        let mut stream = UnixStream::connect(path).await?;
-        check_peer(&stream)?;
-        stream.write_u8(b'D').await?;
+        let mut stream = connect(b'D').await?;
         // Account passwords contain at most 128 UTF-8 characters.
         let len = usize::from(
             stream
@@ -171,11 +282,8 @@ pub async fn command(action: OsString) -> io::Result<()> {
             ))
         }
     };
-    let path = directory(false)?.join("control.sock");
     timeout(TIMEOUT, async {
-        let mut stream = UnixStream::connect(path).await?;
-        check_peer(&stream)?;
-        stream.write_u8(operation).await?;
+        let mut stream = connect(operation).await?;
         if operation == b'S' {
             let mut key = Zeroizing::new([0u8; 64]);
             stream.read_exact(key.as_mut_slice()).await?;
@@ -197,4 +305,3 @@ pub async fn command(action: OsString) -> io::Result<()> {
     })
     .await?
 }
-

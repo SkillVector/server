@@ -7,10 +7,13 @@ use std::{
 
 use thiserror::Error;
 
+mod database;
+pub use database::{DatabaseConfig, DatabaseKind};
+
 pub struct Config {
     pub bind_address: SocketAddr,
     pub admin: Option<AdminConfig>,
-    pub database_url: String,
+    pub database: DatabaseConfig,
     pub oidc: OidcConfig,
     #[cfg(debug_assertions)]
     pub(crate) development: bool,
@@ -71,15 +74,7 @@ impl Config {
         {
             return Err(ConfigError::DevelopmentAddress);
         }
-        let database_url = if development {
-            "sqlite::memory:".into()
-        } else {
-            env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite://skillvector.db".into())
-        };
-
-        if database_url.trim().is_empty() {
-            return Err(ConfigError::EmptyDatabaseUrl);
-        }
+        let database = DatabaseConfig::load(development)?;
 
         let issuer_url = env::var("OIDC_ISSUER_URL")
             .unwrap_or_else(|_| format!("http://127.0.0.1:{}", bind_address.port()));
@@ -117,7 +112,7 @@ impl Config {
             admin,
             #[cfg(debug_assertions)]
             development,
-            database_url,
+            database,
             oidc: OidcConfig {
                 issuer_url,
                 client_id,
@@ -167,6 +162,12 @@ pub enum ConfigError {
     InvalidAdminAddress,
     #[error("DATABASE_URL must not be empty")]
     EmptyDatabaseUrl,
+    #[error("unknown DATABASE_TYPE or incompatible DATABASE_URL")]
+    InvalidDatabaseUrl,
+    #[error("invalid database configuration or incompatible credentials")]
+    InvalidDatabaseConfig,
+    #[error("cannot read local database configuration")]
+    DatabaseFile(#[source] std::io::Error),
     #[error("OIDC_ISSUER_URL must be an HTTPS origin (loopback HTTP permitted for development)")]
     InvalidIssuerUrl,
     #[error("OIDC_REDIRECT_URI must be an HTTPS callback without credentials or fragment (loopback HTTP permitted)")]

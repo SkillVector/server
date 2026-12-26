@@ -6,11 +6,11 @@ use axum::{
     Extension, Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::SqlitePool;
 use uuid::Uuid;
 
 use crate::{
     auth::session::{hash_password, normalize_email, Role, User},
+    db::{is_unique, query, Database},
     error::ApiError,
 };
 
@@ -34,7 +34,7 @@ pub(crate) fn validate_name(name: &str) -> Result<&str, ApiError> {
 }
 
 async fn create(
-    pool: &SqlitePool,
+    pool: &Database,
     email: &str,
     name: &str,
     role: Role,
@@ -45,11 +45,26 @@ async fn create(
     let password = Uuid::new_v4().simple().to_string();
     let hash = hash_password(password.clone()).await?;
     let id = Uuid::new_v4().to_string();
-    let saved = sqlx::query("INSERT INTO users (id,email,password_hash,role,display_name,teacher_id,must_change_password,created_at,updated_at) VALUES (?,?,?,?,?,?,1,datetime('now'),datetime('now')) ON CONFLICT(email) DO NOTHING")
-        .bind(&id).bind(&email).bind(hash).bind(role).bind(name).bind(teacher_id).execute(pool).await?;
-    if saved.rows_affected() == 0 {
-        return Err(ApiError::conflict("该邮箱已存在，未创建账号。"));
-    }
+    query(
+        "INSERT INTO users (id, email, password_hash, role, display_name, teacher_id,
+                            must_change_password, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, TRUE, datetime('now'), datetime('now'))",
+    )
+    .bind(&id)
+    .bind(&email)
+    .bind(hash)
+    .bind(role)
+    .bind(name)
+    .bind(teacher_id)
+    .execute(pool)
+    .await
+    .map_err(|err| {
+        if is_unique(&err) {
+            ApiError::conflict("该邮箱已存在，未创建账号。")
+        } else {
+            err.into()
+        }
+    })?;
     Ok(CreatedAccount {
         id,
         email,
@@ -59,7 +74,7 @@ async fn create(
     })
 }
 
-pub(crate) fn router() -> Router<SqlitePool> {
+pub(crate) fn router() -> Router<Database> {
     Router::new().route("/teacher/recruiters", post(create_recruiter))
 }
 
@@ -71,7 +86,7 @@ struct AccountInput {
 }
 
 async fn create_recruiter(
-    State(pool): State<SqlitePool>,
+    State(pool): State<Database>,
     Extension(user): Extension<User>,
     body: Result<Json<AccountInput>, axum::extract::rejection::JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {

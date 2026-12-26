@@ -10,11 +10,12 @@ use axum::{
     Router,
 };
 use rand::{distributions::Alphanumeric, rngs::StdRng, Rng, SeedableRng};
-use sqlx::SqlitePool;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::{admin_accounts, error::ApiError, mail::Invitations, request_id::attach_request_id};
+use crate::{
+    admin_accounts, db::Database, error::ApiError, mail::Invitations, request_id::attach_request_id,
+};
 
 #[derive(Clone)]
 pub struct AdminKey(Arc<RwLock<Zeroizing<[u8; 64]>>>);
@@ -45,7 +46,7 @@ impl AdminKey {
 }
 
 pub(crate) fn router(
-    pool: SqlitePool,
+    pool: Database,
     key: AdminKey,
     invitations: Invitations,
     auth: crate::auth::session::SessionAuth,

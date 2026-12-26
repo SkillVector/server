@@ -1,6 +1,7 @@
 mod console;
 #[cfg(unix)]
 mod control;
+mod db_cli;
 
 use std::{error::Error, future::IntoFuture};
 
@@ -15,6 +16,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
     if let Some(command) = args.next() {
         #[cfg(unix)]
+        if command == "console" && args.len() == 0 {
+            let code = console::attach().await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return Ok(());
+        }
+        if command == "db" && args.len() == 1 {
+            return db_cli::run(&args.next().unwrap());
+        }
+        #[cfg(unix)]
+        if command == "smtp" && args.len() == 1 {
+            let action = args.next().unwrap();
+            if action == "set" || action == "status" || action == "clear" {
+                return Err("use skillvector smtp set|status|clear on the deployment host".into());
+            }
+        }
+        #[cfg(unix)]
         if command == "admin-key" && args.len() == 1 {
             return Ok(control::command(args.next().unwrap()).await?);
         }
@@ -26,7 +45,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         {
             return Ok(control::show_dev_password().await?);
         }
-        return Err("usage: skillvector-server [admin-key show|reset] [dev-password show]".into());
+        return Err(
+            "usage: skillvector-server [console | db set|status|reset | admin-key show|reset | dev-password show]".into(),
+        );
     }
 
     let interactive = console::is_interactive();
@@ -44,6 +65,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let key = skillvector_server::AdminKey::generate();
         let control = control::Control::bind(
             key.clone(),
+            address,
+            listener.local_addr()?,
+            state.diagnostics(),
             #[cfg(debug_assertions)]
             state.dev_password.clone(),
         )?;

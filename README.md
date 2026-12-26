@@ -2,6 +2,24 @@
 
 在 `server/` 运行 `cargo run --locked`，默认监听 `127.0.0.1:3000`。启动时自动创建 SQLite 数据库、执行迁移并生成本地 OIDC 签名密钥。配置见 `.env.example`，通过进程环境传入，不自动加载 `.env`。生产环境使用 HTTPS，并持久化数据库和签名密钥。
 
+## 数据库配置
+
+在服务的工作目录中运行 `cargo run --locked -- db set`（已编译的程序用 `skillvector-server db set`）。依次输入类型、连接 URL 和对应凭据。URL、密码和令牌输入时不回显。`db status` 查看下次启动使用的类型和配置来源，`db reset` 清除本地配置，不删除数据库。前台控制台也接受这三条命令。
+
+| 类型 | URL 示例 | 凭据 |
+| --- | --- | --- |
+| `sqlite` | `sqlite://skillvector.db` | 无 |
+| `postgres` 或 `postgresql` | `postgresql://db.example.org:5432/skillvector` | 用户名、密码 |
+| `mysql` | `mysql://db.example.org:3306/skillvector` | 用户名、密码 |
+| `mariadb` | `mariadb://db.example.org:3306/skillvector` | 用户名、密码 |
+| `libsql` 或 `turso` | `libsql://example.turso.io` | 认证令牌 |
+
+数据库服务需事先建库并授予建表权限。MySQL 使用 8.0.16+，MariaDB 使用 10.6+。远程连接请配置 TLS 和证书校验。libSQL 也接受 HTTPS，只有本机 libSQL 可用 HTTP。独立输入的用户名和密码覆盖 URL 中的相应字段，密码中的 `@`、`/` 等字符原样输入。
+
+配置以明文写入 `data/database.json`（Unix 权限 `0600`，已忽略），请限制工作目录访问权限。重启后生效，用 `/health/ready` 检查实际连接。启动会初始化表结构，切换数据库不会搬迁原有数据。
+
+设置 `DATABASE_TYPE`、`DATABASE_URL`、`DATABASE_USERNAME`、`DATABASE_PASSWORD`、`DATABASE_AUTH_TOKEN` 中的任一项后，服务整组使用环境变量，不会混用文件里的凭据。只设置 URL 时按协议推断类型。无配置时使用本地 SQLite。开发模式始终使用内存 SQLite。
+
 ## 本机开发环境
 
 在 `server/` 下启动，无需每次设置密码：
@@ -32,12 +50,19 @@ APP_ENV=development cargo run --locked
 | 命令 | 操作 |
 | --- | --- |
 | `help` | 列出当前可用命令 |
+| `db set` / `db status` / `db reset` | 设置、查看或清除本地数据库配置 |
 | `dev-password show` | 仅 Debug 开发服务可用，显示固定的开发者密码；请勿在共享或录制的终端执行 |
 | `admin-key show` | 在当前终端显示管理员密钥，请勿在共享或录制的终端执行 |
 | `admin-key reset` | 在线生成新密钥，旧密钥立即失效；不会打印新密钥 |
 | `exit` | 停止服务并退出，也可按 Ctrl+C |
 
 外部 CLI 也可通过 `cargo run --locked -- dev-password show` 在私有终端查看正在运行的开发实例密码；生产配置或 Release 构建没有该命令。管理后台关闭时，密钥命令不可用。空行按 Ctrl+D 仅关闭控制台，服务继续运行。标准输入或输出不是终端时不启动控制台。交互模式默认不打印常规请求日志，显式设置 `RUST_LOG=info` 可恢复。
+
+### 连接运行中的服务
+
+Unix 系统启用管理后台后，使用与服务相同的用户和 `ADMIN_RUNTIME_DIR`，在另一个私有终端运行 `cargo run --locked -- console` 或 `skillvector-server console`。未指定目录时，从服务的工作目录运行。客户端连接 `control.sock`，不会启动第二个后端。
+
+`help` 列出命令。`status` 显示进程、运行时间、数据库就绪状态和监听地址。`stats` 显示各角色账号、岗位、能力词条和 AI 对话计数。`logs` 实时显示两个 HTTP 端口的请求方法、路由模板、状态码、响应头耗时和请求 ID，回车或 Ctrl+C 返回。`admin-key show` 和 `admin-key reset` 操作运行中实例的密钥。连接模式下 `exit`、Ctrl+D 或关闭终端仅断开控制台。
 
 ## 管理后台
 
