@@ -1,5 +1,6 @@
 use crate::{
     auth::session::{Role, User},
+    db::{query, query_as, Database},
     error::ApiError,
 };
 use axum::{
@@ -11,12 +12,11 @@ use axum::{
 use eventsource_stream::Eventsource;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::SqlitePool;
 use std::{convert::Infallible, env, time::Duration};
 use tokio_stream::{Stream, StreamExt};
 use uuid::Uuid;
 
-pub(crate) fn router() -> Router<SqlitePool> {
+pub(crate) fn router() -> Router<Database> {
     Router::new()
         .route("/assistant/conversations", post(create))
         .route("/assistant/conversations/{id}/messages", post(send))
@@ -30,12 +30,12 @@ fn check_access(user: &User) -> Result<(), ApiError> {
 }
 
 async fn create(
-    State(pool): State<SqlitePool>,
+    State(pool): State<Database>,
     Extension(user): Extension<User>,
 ) -> Result<Json<Value>, ApiError> {
     check_access(&user)?;
     let id = Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO conversations (id, user_id) VALUES (?, ?)")
+    query("INSERT INTO conversations (id, user_id) VALUES (?, ?)")
         .bind(&id)
         .bind(user.id)
         .execute(&pool)
@@ -49,7 +49,7 @@ struct Question {
 }
 
 async fn send(
-    State(pool): State<SqlitePool>,
+    State(pool): State<Database>,
     Extension(user): Extension<User>,
     Path(id): Path<String>,
     Json(input): Json<Question>,
@@ -59,16 +59,17 @@ async fn send(
     if question.is_empty() || question.chars().count() > 4000 {
         return Err(ApiError::bad_request("请输入 1 至 4000 字的问题。"));
     }
-    sqlx::query("SELECT 1 FROM conversations WHERE id = ? AND user_id = ?")
+    query_as::<(String,)>("SELECT id FROM conversations WHERE id = ? AND user_id = ?")
         .bind(&id)
         .bind(user.id)
         .fetch_optional(&pool)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    let upstream = if cfg!(debug_assertions) && env::var("APP_ENV").as_deref() == Ok("development") {
+    let upstream = if cfg!(debug_assertions) && env::var("APP_ENV").as_deref() == Ok("development")
+    {
         None
     } else {
-        let history = sqlx::query_as(
+        let history = query_as(
             "SELECT question, answer FROM exchanges WHERE conversation_id = ? ORDER BY id DESC LIMIT 8",
         )
         .bind(&id)
@@ -87,7 +88,7 @@ async fn send(
 }
 
 fn reply(
-    pool: SqlitePool,
+    pool: Database,
     id: String,
     question: String,
     upstream: Option<reqwest::Response>,
@@ -124,7 +125,7 @@ fn reply(
         if answer.trim().is_empty() {
             Err(failed())?;
         }
-        sqlx::query("INSERT INTO exchanges (conversation_id, question, answer) VALUES (?, ?, ?)")
+        query("INSERT INTO exchanges (conversation_id, question, answer) VALUES (?, ?, ?)")
             .bind(id)
             .bind(question.trim())
             .bind(answer)

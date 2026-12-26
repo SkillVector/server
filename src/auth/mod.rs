@@ -31,11 +31,10 @@ use rsa::{
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use sqlx::SqlitePool;
 use tower_http::cors::CorsLayer;
 use url::Url;
 
-use crate::config::OidcConfig;
+use crate::{config::OidcConfig, db::Database};
 
 const AUTHORIZE: &str = "/oidc/authorize";
 const TOKEN: &str = "/oidc/token";
@@ -44,7 +43,7 @@ const JWKS: &str = "/jwks";
 
 pub(crate) struct OidcProvider {
     config: OidcConfig,
-    pool: SqlitePool,
+    pool: Database,
     signing_key: EncodingKey,
     decoding_key: DecodingKey,
     validation: Validation,
@@ -55,7 +54,7 @@ pub(crate) struct OidcProvider {
 }
 
 impl OidcProvider {
-    pub(crate) fn initialize(config: OidcConfig, pool: SqlitePool) -> anyhow::Result<Self> {
+    pub(crate) fn initialize(config: OidcConfig, pool: Database) -> anyhow::Result<Self> {
         let client_origin = Url::parse(&config.redirect_uri)?
             .origin()
             .ascii_serialization()

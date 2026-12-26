@@ -8,17 +8,17 @@ use axum::{
     Extension, Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{QueryBuilder, SqlitePool};
 use uuid::Uuid;
 
 use crate::{
     auth::session::{hash_password, normalize_email, Role, User},
+    db::{is_unique, query, query_as, Database, Record},
     error::ApiError,
 };
 
 const MAX_BATCH: usize = 100;
 
-pub(crate) fn router() -> Router<SqlitePool> {
+pub(crate) fn router() -> Router<Database> {
     Router::new()
         .route("/teacher/students", get(list))
         .route(
@@ -28,7 +28,7 @@ pub(crate) fn router() -> Router<SqlitePool> {
         .route("/teacher/students/{id}", patch(set_disabled))
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Deserialize, Serialize, sqlx::FromRow)]
 struct Student {
     id: String,
     display_name: String,
@@ -38,14 +38,16 @@ struct Student {
     must_change_password: bool,
 }
 
+impl Record for Student {}
+
 async fn list(
-    State(pool): State<SqlitePool>,
+    State(pool): State<Database>,
     Extension(user): Extension<User>,
 ) -> Result<Json<Vec<Student>>, ApiError> {
     if user.role != Role::Teacher {
         return Err(ApiError::forbidden());
     }
-    let students = sqlx::query_as::<_, Student>(
+    let students = query_as::<Student>(
         "SELECT id, display_name, coalesce(student_no, '') AS student_no, email, disabled_at IS NOT NULL AS disabled,
                 must_change_password
          FROM users WHERE (teacher_id = ? OR ?) AND role = 'student' ORDER BY student_no",
@@ -125,31 +127,37 @@ fn validate(students: &mut [ImportRow]) -> Result<(), ApiError> {
 }
 
 async fn check_existing(
-    pool: &SqlitePool,
+    pool: &Database,
     teacher_id: &str,
     students: &[ImportRow],
 ) -> Result<(), ApiError> {
-    let mut query = QueryBuilder::new("WITH batch(line, email, student_no) AS (");
-    query.push_values(students, |mut values, student| {
-        values
-            .push_bind(student.row)
-            .push_bind(&student.email)
-            .push_bind(&student.student_no);
-    });
-    query
-        .push(
-            ") SELECT line, '邮箱' FROM batch JOIN users ON users.email = batch.email
-             UNION ALL
-             SELECT line, '学号' FROM batch JOIN users ON users.student_no = batch.student_no
-             WHERE users.teacher_id = ",
-        )
-        .push_bind(teacher_id)
-        .push(" ORDER BY line LIMIT 1");
-    if let Some((row, field)) = query
-        .build_query_as::<(u32, String)>()
-        .fetch_optional(pool)
-        .await?
-    {
+    // SELECT ... UNION ALL works across all dialects, including MySQL's CTEs.
+    // Only the number of rows varies in the SQL. All worksheet data stays bound.
+    let mut sql = String::from("WITH batch(sheet_row, email, student_no) AS (SELECT ? + 0, ?, ?");
+    for _ in &students[1..] {
+        sql.push_str(" UNION ALL SELECT ? + 0, ?, ?");
+    }
+    sql.push_str(
+        ") SELECT batch.email, CASE WHEN by_email.id IS NOT NULL THEN '邮箱' ELSE '学号' END
+         FROM batch
+         LEFT JOIN users by_email ON lower(by_email.email) = batch.email
+         LEFT JOIN users by_number ON by_number.teacher_id = ? AND by_number.student_no = batch.student_no
+         WHERE by_email.id IS NOT NULL OR by_number.id IS NOT NULL
+         ORDER BY batch.sheet_row LIMIT 1",
+    );
+    let mut batch = query_as::<(String, String)>(&sql);
+    for student in students {
+        batch = batch
+            .bind(i64::from(student.row))
+            .bind(&student.email)
+            .bind(&student.student_no);
+    }
+    if let Some((email, field)) = batch.bind(teacher_id).fetch_optional(pool).await? {
+        let row = students
+            .iter()
+            .find(|student| student.email == email)
+            .ok_or_else(ApiError::internal)?
+            .row;
         return Err(ApiError::conflict(format!(
             "第 {row} 行：{field}已被使用。本批次未导入。"
         )));
@@ -158,7 +166,7 @@ async fn check_existing(
 }
 
 async fn import(
-    State(pool): State<SqlitePool>,
+    State(pool): State<Database>,
     Extension(user): Extension<User>,
     body: Result<Json<Batch>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -170,7 +178,7 @@ async fn import(
     validate(&mut students)?;
     check_existing(&pool, &user.id, &students).await?;
 
-    // Hash sequentially, without holding a SQLite writer lock or pool connection.
+    // Hash sequentially, without holding a writer lock or pool connection.
     let mut credentials = Vec::with_capacity(students.len());
     for _ in &students {
         let password = Uuid::new_v4().simple().to_string();
@@ -179,15 +187,14 @@ async fn import(
     }
 
     let mut created = Vec::with_capacity(students.len());
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_write().await?;
     for (student, (initial_password, hash)) in students.into_iter().zip(credentials) {
         let id = Uuid::new_v4().to_string();
         // A concurrent registration may have claimed an email since check_existing.
-        let inserted = sqlx::query(
+        let inserted = query(
             "INSERT INTO users (id, role, teacher_id, display_name, student_no, email,
                                 password_hash, must_change_password, created_at, updated_at)
-             VALUES (?, 'student', ?, ?, ?, ?, ?, 1, datetime('now'), datetime('now'))
-             ON CONFLICT DO NOTHING",
+             VALUES (?, 'student', ?, ?, ?, ?, ?, TRUE, datetime('now'), datetime('now'))",
         )
         .bind(&id)
         .bind(&user.id)
@@ -195,9 +202,13 @@ async fn import(
         .bind(&student.student_no)
         .bind(&student.email)
         .bind(hash)
-        .execute(&mut *tx)
-        .await?;
-        if inserted.rows_affected() == 0 {
+        .execute(&mut tx)
+        .await;
+        if let Err(err) = inserted {
+            tx.rollback().await?;
+            if !is_unique(&err) {
+                return Err(err.into());
+            }
             return Err(ApiError::conflict(format!(
                 "第 {} 行：邮箱或学号已被使用。本批次未导入。",
                 student.row
@@ -230,7 +241,7 @@ struct AccountStatus {
 }
 
 async fn set_disabled(
-    State(pool): State<SqlitePool>,
+    State(pool): State<Database>,
     Extension(user): Extension<User>,
     Path(id): Path<String>,
     body: Result<Json<AccountStatus>, JsonRejection>,
@@ -239,8 +250,8 @@ async fn set_disabled(
         return Err(ApiError::forbidden());
     }
     let Json(status) = body.map_err(|_| ApiError::bad_request("请指定是否停用账号。"))?;
-    let mut tx = pool.begin().await?;
-    let updated = sqlx::query(
+    let mut tx = pool.begin_write().await?;
+    let updated = query(
         "UPDATE users SET disabled_at = CASE WHEN ? THEN datetime('now') ELSE NULL END,
                           updated_at = datetime('now')
          WHERE id = ? AND role = 'student' AND (teacher_id = ? OR ?)",
@@ -249,15 +260,15 @@ async fn set_disabled(
     .bind(&id)
     .bind(&user.id)
     .bind(user.developer)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await?;
-    if updated.rows_affected() == 0 {
+    if updated == 0 {
         return Err(ApiError::not_found());
     }
     if status.disabled {
-        sqlx::query("DELETE FROM sessions WHERE user_id = ?")
+        query("DELETE FROM sessions WHERE user_id = ?")
             .bind(&id)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await?;
     }
     tx.commit().await?;

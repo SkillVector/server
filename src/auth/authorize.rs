@@ -19,7 +19,8 @@ use tokio::sync::Semaphore;
 use url::Url;
 use uuid::Uuid;
 
-use super::{digest, random_secret, unix_timestamp, OidcError, OidcProvider};
+use super::{digest, random_secret, OidcError, OidcProvider};
+use crate::db::{query, query_as, Database, Record, Transaction};
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -259,26 +260,57 @@ async fn finish(provider: &OidcProvider, form: LoginForm) -> Result<Response, Oi
     if password.is_empty() || password.len() > 1024 {
         return Err(OidcError::InvalidCredentials);
     }
-    let (id, _) = verify(&provider.pool, &email, password, false).await?;
+    let (id, hash) = verify(&provider.pool, &email, password, false).await?;
     let code = random_secret();
-    let now = unix_timestamp()?;
-    let mut tx = provider.pool.begin().await?;
-    sqlx::query("DELETE FROM oidc_authorization_codes WHERE expires_at <= ?")
-        .bind(now)
-        .execute(&mut *tx)
+    query("DELETE FROM oidc_authorization_codes WHERE expires_at <= unixepoch()")
+        .execute(&provider.pool)
         .await?;
-    sqlx::query("INSERT INTO oidc_authorization_codes \
+    let mut tx = provider.pool.begin_write().await?;
+    if lock_verified(&mut tx, &id, &email, &hash).await? != Some(false) {
+        return Err(OidcError::InvalidCredentials);
+    }
+    query("INSERT INTO oidc_authorization_codes \
         (id, code_hash, client_id, user_id, redirect_uri, scope, nonce, code_challenge, expires_at, created_at) \
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, unixepoch()+60, unixepoch())")
         .bind(Uuid::new_v4().to_string()).bind(digest(&code)).bind(&params.client_id).bind(id)
         .bind(&params.redirect_uri).bind(&params.scope).bind(params.nonce.as_deref())
-        .bind(&params.code_challenge).bind(now + 60).bind(now).execute(&mut *tx).await?;
+        .bind(&params.code_challenge).execute(&mut tx).await?;
     tx.commit().await?;
     Ok(redirect(target, "code", &code, state))
 }
 
+#[derive(sqlx::FromRow, Deserialize)]
+struct AccountCredentials {
+    password_hash: String,
+    email: String,
+    must_change_password: bool,
+}
+
+impl Record for AccountCredentials {}
+
+// Argon2 runs outside the transaction. Recheck credentials under the same user
+// lock as account edits before issuing a code, changing a password or logging in.
+pub(super) async fn lock_verified(
+    tx: &mut Transaction,
+    id: &str,
+    email: &str,
+    hash: &str,
+) -> Result<Option<bool>, sqlx::Error> {
+    let row = query_as::<AccountCredentials>(
+        "SELECT password_hash, email, must_change_password FROM users
+         WHERE id=? AND disabled_at IS NULL AND activation_hash IS NULL
+           AND role IN ('student','teacher','recruiter') FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(tx)
+    .await?;
+    Ok(row
+        .filter(|user| user.password_hash == hash && user.email.eq_ignore_ascii_case(email))
+        .map(|user| user.must_change_password))
+}
+
 pub(super) async fn verify(
-    pool: &sqlx::SqlitePool,
+    pool: &Database,
     email: &str,
     password: String,
     allow_initial: bool,
@@ -287,9 +319,9 @@ pub(super) async fn verify(
     let permit = HASH_SLOTS
         .try_acquire()
         .map_err(|_| OidcError::TooManyRequests)?;
-    let user: Option<(String, String)> = sqlx::query_as(
-        "SELECT id, password_hash FROM users WHERE email = ? AND disabled_at IS NULL
-         AND activation_hash IS NULL AND (? OR must_change_password = 0)",
+    let user: Option<(String, String)> = query_as(
+        "SELECT id, password_hash FROM users WHERE lower(email) = ? AND disabled_at IS NULL
+         AND activation_hash IS NULL AND (? OR must_change_password = FALSE)",
     )
     .bind(email)
     .bind(allow_initial)
@@ -313,7 +345,7 @@ pub(super) async fn verify(
         let matches = Argon2::default()
             .verify_password(password.as_bytes(), hash)
             .is_ok();
-        if !matches {
+        if !matches || stored.is_none() {
             return Err(OidcError::InvalidCredentials);
         }
         hash_string.ok_or(OidcError::InvalidCredentials)

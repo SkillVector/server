@@ -7,14 +7,14 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::{Executor, Sqlite, SqlitePool};
 
 use crate::{
     auth::{digest, session::hash_password},
+    db::{query, query_as, Database, Executor},
     error::ApiError,
 };
 
-pub(crate) fn router() -> Router<SqlitePool> {
+pub(crate) fn router() -> Router<Database> {
     Router::new()
         .route("/auth/activate", get(page).post(activate))
         .route(
@@ -36,12 +36,13 @@ async fn page() -> impl axum::response::IntoResponse {
 }
 
 pub(crate) async fn frontend_url<'a>(
-    db: impl Executor<'a, Database = Sqlite>,
+    db: impl Into<Executor<'a>>,
 ) -> Result<Option<String>, ApiError> {
     Ok(
-        sqlx::query_scalar("SELECT frontend_url FROM login_settings WHERE id=1")
+        query_as::<(String,)>("SELECT frontend_url FROM login_settings WHERE id=1")
             .fetch_optional(db)
-            .await?,
+            .await?
+            .map(|(url,)| url),
     )
 }
 
@@ -57,23 +58,35 @@ fn invalid_link() -> ApiError {
 }
 
 async fn activate(
-    State(pool): State<SqlitePool>,
+    State(pool): State<Database>,
     Json(input): Json<Confirmation>,
 ) -> Result<Json<Value>, ApiError> {
     let token_hash = digest(&input.token);
     // Check before hashing a password, then consume atomically in case of a resend or double submit.
-    sqlx::query("SELECT 1 FROM users WHERE activation_hash=? AND activation_expires_at>unixepoch() AND disabled_at IS NULL")
-        .bind(&token_hash).fetch_optional(&pool).await?.ok_or_else(invalid_link)?;
+    let (valid,) = query_as::<(bool,)>(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE activation_hash=?
+                       AND activation_expires_at>unixepoch() AND disabled_at IS NULL)",
+    )
+    .bind(&token_hash)
+    .fetch_one(&pool)
+    .await?;
+    if !valid {
+        return Err(invalid_link());
+    }
     let password = hash_password(input.password).await?;
     let url = frontend_url(&pool)
         .await?
         .ok_or_else(|| ApiError::unavailable("尚未配置前端登录地址。"))?;
-    let result = sqlx::query(
+    let updated = query(
         "UPDATE users SET activation_hash=NULL, activation_expires_at=NULL, password_hash=?,
-                email_verified_at=datetime('now'), updated_at=datetime('now'), must_change_password=0
+                email_verified_at=datetime('now'), updated_at=datetime('now'), must_change_password=FALSE
          WHERE activation_hash=? AND activation_expires_at>unixepoch() AND disabled_at IS NULL",
-    ).bind(password).bind(token_hash).execute(&pool).await?;
-    if result.rows_affected() == 0 {
+    )
+    .bind(password)
+    .bind(token_hash)
+    .execute(&pool)
+    .await?;
+    if updated == 0 {
         return Err(invalid_link());
     }
     Ok(Json(json!({"frontend_url": url})))

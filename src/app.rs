@@ -7,12 +7,13 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
+use tokio::sync::broadcast;
 
 use crate::{
     accounts, activation, admin, assistant,
     auth::{session, OidcProvider},
     config::Config,
-    db::Database,
+    db::{query_as, Database},
     error::ApiError,
     jobs,
     mail::Invitations,
@@ -25,11 +26,54 @@ pub type DevPassword = Arc<zeroize::Zeroizing<String>>;
 
 pub struct AppState {
     database: Database,
+    requests: broadcast::Sender<Arc<str>>,
     oidc: Arc<OidcProvider>,
     invitations: Invitations,
     auth: session::SessionAuth,
     #[cfg(debug_assertions)]
     pub dev_password: Option<DevPassword>,
+}
+
+#[derive(Clone)]
+pub struct Diagnostics {
+    database: Database,
+    pub requests: broadcast::Sender<Arc<str>>,
+}
+
+impl Diagnostics {
+    pub async fn ready(&self) -> bool {
+        self.database.health_check().await.is_ok()
+    }
+
+    pub async fn stats(&self) -> Result<String, sqlx::Error> {
+        let (users, students, teachers, alumni, recruiters, jobs, skills, chats, exchanges): (
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = query_as(
+            "SELECT count(*),
+                    count(CASE WHEN role = 'student' THEN 1 END),
+                    count(CASE WHEN role = 'teacher' THEN 1 END),
+                    count(CASE WHEN role = 'alumni' THEN 1 END),
+                    count(CASE WHEN role = 'recruiter' THEN 1 END),
+                    (SELECT count(*) FROM jobs),
+                    (SELECT count(*) FROM skill_entries),
+                    (SELECT count(*) FROM conversations),
+                    (SELECT count(*) FROM exchanges)
+             FROM users",
+        )
+        .fetch_one(&self.database)
+        .await?;
+        Ok(format!(
+            "用户 {users}（学生 {students}，教师 {teachers}，校友 {alumni}，招聘者 {recruiters}）\n岗位 {jobs}，能力词条 {skills}，AI 会话 {chats}，问答 {exchanges}"
+        ))
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -63,12 +107,12 @@ fn development_password() -> anyhow::Result<String> {
 
 impl AppState {
     pub async fn initialize(config: Config) -> anyhow::Result<Self> {
-        let database = Database::connect(&config.database_url).await?;
-        let auth = session::SessionAuth::new(database.pool().clone());
+        let database = Database::connect(&config.database).await?;
+        let auth = session::SessionAuth::new(database.clone());
         #[cfg(debug_assertions)]
         let (auth, dev_password) = if config.development {
             anyhow::ensure!(
-                config.database_url == "sqlite::memory:",
+                config.database.is_memory(),
                 "development requires an in-memory database"
             );
             let password = zeroize::Zeroizing::new(development_password()?);
@@ -84,9 +128,10 @@ impl AppState {
             (auth, None)
         };
         let invitations = Invitations::from_env(&config.oidc.issuer_url)?;
-        let oidc = OidcProvider::initialize(config.oidc, database.pool().clone())?;
+        let oidc = OidcProvider::initialize(config.oidc, database.clone())?;
         Ok(Self {
             database,
+            requests: broadcast::Sender::new(128),
             auth,
             #[cfg(debug_assertions)]
             dev_password,
@@ -95,18 +140,26 @@ impl AppState {
         })
     }
 
+    pub fn diagnostics(&self) -> Diagnostics {
+        Diagnostics {
+            database: self.database.clone(),
+            requests: self.requests.clone(),
+        }
+    }
+
     pub fn admin_router(&self, key: admin::AdminKey) -> Router {
         admin::router(
-            self.database.pool().clone(),
+            self.database.clone(),
             key,
             self.invitations.clone(),
             self.auth.clone(),
         )
+        .layer(axum::Extension(self.requests.clone()))
     }
 }
 
 pub fn router(state: AppState) -> Router {
-    let pool = state.database.pool().clone();
+    let pool = state.database.clone();
     let protected = Router::new()
         .merge(session::protected())
         .merge(students::router())
@@ -131,6 +184,7 @@ pub fn router(state: AppState) -> Router {
         .merge(state.oidc.router())
         .fallback(async || ApiError::not_found())
         .layer(middleware::from_fn(attach_request_id))
+        .layer(axum::Extension(state.requests))
 }
 
 async fn ready(State(db): State<Database>) -> Result<Json<Value>, ApiError> {

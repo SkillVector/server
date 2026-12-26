@@ -10,40 +10,68 @@ use axum::{
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::SqlitePool;
 
 use super::{authorize, digest, random_secret, OidcError};
-use crate::error::ApiError;
+use crate::{
+    db::{query, query_as, Database, Param, Record},
+    error::ApiError,
+};
 
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, sqlx::Type)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[sqlx(rename_all = "lowercase")]
 pub(crate) enum Role {
     Student,
     Teacher,
     Recruiter,
 }
 
-#[derive(Clone, Serialize, sqlx::FromRow)]
+impl From<Role> for Param<'_> {
+    fn from(role: Role) -> Self {
+        match role {
+            Role::Student => "student",
+            Role::Teacher => "teacher",
+            Role::Recruiter => "recruiter",
+        }
+        .into()
+    }
+}
+
+impl TryFrom<String> for Role {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "student" => Ok(Self::Student),
+            "teacher" => Ok(Self::Teacher),
+            "recruiter" => Ok(Self::Recruiter),
+            _ => Err("unsupported user role"),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub(crate) struct User {
     pub id: String,
     pub email: String,
     pub display_name: String,
+    #[sqlx(try_from = "String")]
     pub role: Role,
     #[sqlx(skip)]
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
     pub developer: bool,
 }
 
+impl Record for User {}
+
 #[derive(Clone)]
 pub(crate) struct SessionAuth {
-    pool: SqlitePool,
+    pool: Database,
     #[cfg(debug_assertions)]
     developer_id: Option<std::sync::Arc<str>>,
 }
 
 impl SessionAuth {
-    pub(crate) fn new(pool: SqlitePool) -> Self {
+    pub(crate) fn new(pool: Database) -> Self {
         Self {
             pool,
             #[cfg(debug_assertions)]
@@ -55,14 +83,14 @@ impl SessionAuth {
     const DEVELOPER_EMAIL: &'static str = "dev@cjlu.edu.cn";
     #[cfg(debug_assertions)]
     pub(crate) async fn seed_developer(&mut self, password: String) -> Result<(), ApiError> {
-        let hash = hash_password(password.clone()).await?;
+        let hash = hash_password(password).await?;
         let id = uuid::Uuid::new_v4().to_string();
-        sqlx::query(
+        query(
             "INSERT INTO users (id, email, password_hash, role, display_name, created_at, updated_at)
              VALUES (?, ?, ?, 'teacher', '开发管理员', datetime('now'), datetime('now'))",
         )
         .bind(&id)
-        .bind("dev@cjlu.edu.cn")
+        .bind(Self::DEVELOPER_EMAIL)
         .bind(&hash)
         .execute(&self.pool)
         .await?;
@@ -74,7 +102,7 @@ impl SessionAuth {
             ("dev-recruiter@cjlu.edu.cn", "开发招聘者", Role::Recruiter),
         ] {
             let id = uuid::Uuid::new_v4().to_string();
-            sqlx::query(
+            query(
                 "INSERT INTO users (id, email, password_hash, role, display_name, created_at, updated_at)
                  VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))",
             )
@@ -90,10 +118,11 @@ impl SessionAuth {
     }
 
     async fn lookup(&self, hash: &str) -> Result<User, ApiError> {
-        let user = sqlx::query_as::<_, User>(
+        let user = query_as::<User>(
             "SELECT u.id, u.email, u.display_name, u.role FROM users u JOIN sessions s ON u.id=s.user_id
              WHERE s.token_hash=? AND s.expires_at>unixepoch() AND u.disabled_at IS NULL
-               AND u.activation_hash IS NULL AND u.must_change_password=0",
+               AND u.activation_hash IS NULL AND u.must_change_password=FALSE
+               AND u.role IN ('student','teacher','recruiter')",
         )
         .bind(hash)
         .fetch_optional(&self.pool)
@@ -127,11 +156,11 @@ impl SessionAuth {
 #[derive(Clone)]
 struct TokenHash(String);
 
-pub(crate) fn public() -> Router<SqlitePool> {
+pub(crate) fn public() -> Router<Database> {
     Router::new().route("/auth/login", post(login))
 }
 
-pub(crate) fn protected() -> Router<SqlitePool> {
+pub(crate) fn protected() -> Router<Database> {
     Router::new()
         .route("/me", get(me))
         .route("/auth/logout", post(logout))
@@ -161,10 +190,10 @@ async fn me(Extension(user): Extension<User>) -> Json<User> {
 }
 
 async fn logout(
-    State(pool): State<SqlitePool>,
+    State(pool): State<Database>,
     Extension(hash): Extension<TokenHash>,
 ) -> Result<StatusCode, ApiError> {
-    sqlx::query("DELETE FROM sessions WHERE token_hash=?")
+    query("DELETE FROM sessions WHERE token_hash=?")
         .bind(hash.0)
         .execute(&pool)
         .await?;
@@ -224,7 +253,7 @@ struct Credentials {
 }
 
 async fn login(
-    State(pool): State<SqlitePool>,
+    State(pool): State<Database>,
     Json(form): Json<Credentials>,
 ) -> Result<Json<Value>, ApiError> {
     let email = normalize_email(&form.email)?;
@@ -244,25 +273,34 @@ async fn login(
         Some(password) => Some(hash_password(password).await?),
         None => None,
     };
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    // Recheck the exact hash under the write lock: an initial password is single-use.
-    let initial: bool = sqlx::query_scalar("SELECT must_change_password FROM users WHERE id=? AND password_hash=? AND disabled_at IS NULL AND activation_hash IS NULL AND role IN ('student','teacher','recruiter')")
-        .bind(&id).bind(hash).fetch_optional(&mut *tx).await?.ok_or_else(ApiError::credentials)?;
+    // Keep expiry range locks separate from inserts on InnoDB.
+    query("DELETE FROM sessions WHERE expires_at<=unixepoch()")
+        .execute(&pool)
+        .await?;
+    let mut tx = pool.begin_write().await?;
+    let initial = authorize::lock_verified(&mut tx, &id, &email, &hash)
+        .await?
+        .ok_or_else(ApiError::credentials)?;
     if initial {
         let Some(new_hash) = replacement else {
             return Ok(Json(json!({"must_change_password":true})));
         };
-        sqlx::query("UPDATE users SET password_hash=?, must_change_password=0, updated_at=datetime('now') WHERE id=?")
-            .bind(new_hash).bind(&id).execute(&mut *tx).await?;
+        query("UPDATE users SET password_hash=?, must_change_password=FALSE, updated_at=datetime('now') WHERE id=?")
+            .bind(new_hash).bind(&id).execute(&mut tx).await?;
     } else if replacement.is_some() {
         return Err(ApiError::bad_request("该账号无需设置初始密码。"));
     }
     let token = random_secret();
-    sqlx::query("DELETE FROM sessions WHERE expires_at<=unixepoch()")
-        .execute(&mut *tx)
+    let token_hash = digest(&token);
+    query("INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,unixepoch()+28800)")
+        .bind(&token_hash)
+        .bind(id)
+        .execute(&mut tx)
         .await?;
-    let expiry: i64 = sqlx::query_scalar("INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,unixepoch()+28800) RETURNING expires_at")
-        .bind(digest(&token)).bind(id).fetch_one(&mut *tx).await?;
+    let (expiry,) = query_as::<(i64,)>("SELECT expires_at FROM sessions WHERE token_hash=?")
+        .bind(&token_hash)
+        .fetch_one(&mut tx)
+        .await?;
     tx.commit().await?;
     Ok(Json(json!({"access_token":token,"expires_at":expiry})))
 }
